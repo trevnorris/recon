@@ -6,9 +6,10 @@ all upstream Claude logic is untouched, so the branch stays easy to review and t
 rebase on upstream.
 
 - Branch: `codex-support`
-- Status: **Step 1 complete and validated end-to-end** (discovery + parse +
-  file-based status). **Step 2 pending** (TUI scraping to catch mid-task
-  approval prompts — see [Pending: step 2](#pending-step-2)).
+- Status: **Steps 1 and 2 complete and validated end-to-end.** Step 1 =
+  discovery + parse + file-based status. Step 2 = TUI scraping that catches the
+  cases the rollout can't (mid-task approval prompts and the startup trust
+  prompt) — see [Step 2: Codex pane scraping](#step-2-codex-pane-scraping).
 
 ## What it does
 
@@ -110,6 +111,11 @@ File-based heuristic in `codex_status()`:
 The `task_complete → Input` mapping is what surfaces "this agent is waiting on
 you."
 
+When a pane target is available, `codex_pane_status()` (step 2) is consulted
+**first** and a decisive Working/Input from the pane takes precedence over the
+table above. The file heuristic is the fallback when the pane shows no decisive
+marker (idle composer, plain output).
+
 ## Performance
 
 Codex discovery does **zero filesystem work when no Codex pane is running**
@@ -125,7 +131,10 @@ prune is the obvious optimization if it ever matters.
 Unit tests (`cargo test`): `codex_session_id_extracts_uuid`,
 `parse_codex_rollout_extracts_fields_and_status`,
 `codex_status_working_while_turn_in_progress` build synthetic rollouts and assert
-parsing/status.
+parsing/status. Step 2 adds pane-scanner tests over captured TUI text:
+`codex_pane_working_marker`, `codex_pane_selection_menu_is_input`,
+`codex_pane_composer_is_none`, `codex_pane_working_wins_over_menu`, and
+`codex_menu_line_detection`.
 
 Live test (no token cost until you submit a prompt):
 
@@ -143,8 +152,10 @@ it takes a turn it links to the rollout with real model/context/status.
 ## Gotchas
 
 - **Rollout is written lazily on the first turn**, not at session start. A Codex
-  sitting at its "trust this directory?" prompt has no rollout → shown as a **New
-  placeholder** keyed `codex-tmux-<pane_target>`.
+  with no rollout yet is shown as a placeholder keyed `codex-tmux-<pane_target>`.
+  Its status is **New** by default, but step 2's pane scrape upgrades it to
+  **Input** when the pane is at a `› N.` menu (e.g. the "trust this directory?"
+  prompt), so a brand-new session waiting on you still surfaces correctly.
 - **`node` wrapper + nesting**: the npm package runs `node` → native
   `@openai/codex-linux-x64/.../bin/codex`, and when launched from an interactive
   shell the chain is `bash -> node -> codex`, i.e. `codex` is a *grandchild* of
@@ -154,20 +165,28 @@ it takes a turn it links to the rollout with real model/context/status.
   cwd are ambiguous (newest rollout wins). Disambiguating by process start time
   vs `session_meta.timestamp` is a future refinement.
 
-## Pending: step 2 — Codex pane scraping
+## Step 2: Codex pane scraping
 
 File-based status alone can't see two "needs input" cases: a **mid-task
 tool-approval prompt** (Codex is blocked on your approval but writes no
 `task_complete`, so it reads as Working) and the **startup trust prompt** (no
-rollout yet, so it shows as the New placeholder). Fix = scrape the pane with
+rollout yet, so it shows as the New placeholder). The fix scrapes the pane with
 `tmux capture-pane -t <target> -p`, mirroring Claude's `pane_status()`.
 
-### Plan
+### How it works
 
-Add `codex_pane_status(pane_target) -> Option<SessionStatus>` and call it from
-`codex_status()` when a pane target is available; let the pane result take
-precedence over the file-based result for `Input`/`Working`. This also upgrades
-the trust-prompt placeholder from New → Input.
+`codex_pane_status(pane_target) -> Option<SessionStatus>` captures the pane and
+delegates to the pure scanner `codex_status_from_pane(content)` (split out so it
+is unit-testable without a live tmux server). It is wired into two call sites:
+
+1. **Linked rollout** — `codex_status(info, prev, pane_target)` consults the
+   pane first; a decisive Working/Input wins over the file heuristic, so a
+   mid-task approval prompt surfaces as Input instead of Working.
+2. **New placeholder** — the no-rollout-yet branch scrapes the pane directly, so
+   a pane parked at the `› 1. Yes, …` trust menu shows Input instead of New.
+
+When the pane shows no decisive marker (idle composer, plain output) the scanner
+returns `None` and the caller falls back to the file-based status.
 
 ### Confirmed Codex TUI markers (v0.136.0, captured live)
 
@@ -185,11 +204,16 @@ Scan the last ~10 non-empty lines bottom-up:
   e.g. `› Implement {feature}`; the bottom status line is `<model> · <cwd>`
   (e.g. `gpt-5.5 xhigh · /tmp/foo`). Codex's own messages start with `• `.
 
-### Precedence (proposed `codex_status` with pane)
+### Precedence (`codex_status` with pane)
 
 1. pane shows `esc to interrupt` → **Working**
 2. pane shows a `›  N.` selection menu → **Input**
 3. otherwise → fall back to the file-based status (task_started/complete + age)
+
+Validated live against Codex v0.136.0: the idle composer (`› Implement
+{feature}`) correctly reads as not-a-menu (falls through), and the `/model`
+picker — which uses the identical `› 1. …` widget as the trust/approval prompts
+— surfaces as **Input** even before any rollout exists.
 
 ### Caveat
 

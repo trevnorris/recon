@@ -1335,8 +1335,12 @@ fn discover_codex_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sess
         let Some((path, meta_cwd, _)) = best else {
             // Live codex pane with no rollout yet (e.g. still at the startup
             // "trust this directory?" prompt). Show a New placeholder so the
-            // pane is still visible, mirroring Claude's brand-new handling.
+            // pane is still visible, mirroring Claude's brand-new handling. The
+            // rollout is written lazily on the first turn, so the only signal for
+            // a pane parked at the trust prompt is the pane itself — scrape it so
+            // that `› 1. Yes, …` menu surfaces as Input rather than New.
             let (project_name, relative_dir, branch) = git_project_info(&pane_cwd);
+            let status = codex_pane_status(&pane_target).unwrap_or(SessionStatus::New);
             out.push(Session {
                 session_id: format!("codex-tmux-{pane_target}"),
                 project_name,
@@ -1348,7 +1352,7 @@ fn discover_codex_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sess
                 model: None,
                 total_input_tokens: 0,
                 total_output_tokens: 0,
-                status: SessionStatus::New,
+                status,
                 pid: Some(pid),
                 effort: None,
                 last_activity: None,
@@ -1371,7 +1375,7 @@ fn discover_codex_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sess
 
         let cwd = info.cwd.clone().unwrap_or(meta_cwd);
         let (project_name, relative_dir, branch) = git_project_info(&cwd);
-        let status = codex_status(&info, prev);
+        let status = codex_status(&info, prev, Some(pane_target.as_str()));
 
         out.push(Session {
             session_id,
@@ -1678,7 +1682,21 @@ fn parse_codex_rollout(path: &Path, prev: Option<&Session>) -> CodexInfo {
 /// - Input:   the last turn completed and the session is waiting on the user
 /// - Idle:    stale, or completed long ago
 /// - New:     a fresh session with no turns or tokens yet
-fn codex_status(info: &CodexInfo, prev: Option<&Session>) -> SessionStatus {
+fn codex_status(
+    info: &CodexInfo,
+    prev: Option<&Session>,
+    pane_target: Option<&str>,
+) -> SessionStatus {
+    // The pane scraper catches two cases the rollout can't: a mid-task
+    // tool-approval prompt (Codex is blocked but writes no task_complete, so the
+    // file logic reads Working) and a turn that just ended. When it returns a
+    // decisive Working/Input it wins; otherwise fall back to the file heuristic.
+    if let Some(target) = pane_target {
+        if let Some(s) = codex_pane_status(target) {
+            return s;
+        }
+    }
+
     let age = activity_age_secs(info.last_activity.as_deref());
     match info.last_task_started {
         Some(true) => {
@@ -1706,6 +1724,72 @@ fn codex_status(info: &CodexInfo, prev: Option<&Session>) -> SessionStatus {
             }
         }
     }
+}
+
+/// Scrape a Codex pane's TUI to detect states the rollout file can't express,
+/// mirroring Claude's `pane_status()`. Returns `None` when no decisive marker is
+/// present (idle composer, plain output) so the caller falls back to the
+/// file-based heuristic.
+///
+/// Captured live from Codex v0.136.0; see docs/codex-support.md → "step 2".
+fn codex_pane_status(pane_target: &str) -> Option<SessionStatus> {
+    let output = std::process::Command::new("tmux")
+        .args(["capture-pane", "-t", pane_target, "-p"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let content = String::from_utf8_lossy(&output.stdout);
+    codex_status_from_pane(&content)
+}
+
+/// Pure marker scan over captured pane text (split out so it's unit-testable
+/// without a live tmux server). Scans the last 10 non-empty lines bottom-up:
+///   - Working: a line containing "esc to interrupt" (e.g. `• Working (1s • esc
+///     to interrupt)`).
+///   - Input: a selection menu — a line starting with `›` (U+203A) followed by a
+///     digit and `.` (e.g. `› 1. Yes, continue`). This one widget covers both
+///     the startup trust prompt and mid-task approval prompts.
+///
+/// The composer also starts with `›`, so the digit-then-`.` check distinguishes
+/// a menu from typed text. A user typing a line that begins with "1." is a rare
+/// false positive, the same theoretical gap Claude's `❯`-based scraper has.
+fn codex_status_from_pane(content: &str) -> Option<SessionStatus> {
+    let mut lines_checked = 0;
+    for line in content.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Working takes priority: the turn-in-progress status line.
+        if trimmed.contains("esc to interrupt") {
+            return Some(SessionStatus::Working);
+        }
+
+        // Input: a `› N.` selection menu (trust prompt or approval prompt).
+        if is_codex_menu_line(trimmed) {
+            return Some(SessionStatus::Input);
+        }
+
+        lines_checked += 1;
+        if lines_checked >= 10 {
+            break;
+        }
+    }
+    None
+}
+
+/// True if a trimmed line is a Codex selection-menu row: `›` (U+203A) followed
+/// by one or more digits and then `.`, e.g. `› 1. Yes, continue`.
+fn is_codex_menu_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('\u{203A}') else {
+        return false;
+    };
+    let after = rest.trim_start();
+    let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && after[digits..].starts_with('.')
 }
 
 /// Seconds since an ISO-8601 timestamp; i64::MAX if missing/unparseable.
@@ -1955,7 +2039,7 @@ mod tests {
         assert_eq!(codex_rollout_cwd(&path).as_deref(), Some("/tmp/foo"));
 
         // Last event is a fresh task_complete → awaiting the user → Input.
-        assert_eq!(codex_status(&info, None), SessionStatus::Input);
+        assert_eq!(codex_status(&info, None, None), SessionStatus::Input);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1974,7 +2058,62 @@ mod tests {
             file_size: 1,
             last_task_started: Some(true),
         };
-        assert_eq!(codex_status(&info, None), SessionStatus::Working);
+        assert_eq!(codex_status(&info, None, None), SessionStatus::Working);
+    }
+
+    #[test]
+    fn codex_pane_working_marker() {
+        let pane = "\
+• Ran ls -la
+  └ total 8
+• Working (1s • esc to interrupt)";
+        assert_eq!(
+            codex_status_from_pane(pane),
+            Some(SessionStatus::Working)
+        );
+    }
+
+    #[test]
+    fn codex_pane_selection_menu_is_input() {
+        // Covers both the startup trust prompt and mid-task approval prompts.
+        let pane = "\
+Allow Codex to run `rm foo`?
+› 1. Yes, continue
+  2. No, stop
+Press enter to continue";
+        assert_eq!(codex_status_from_pane(pane), Some(SessionStatus::Input));
+    }
+
+    #[test]
+    fn codex_pane_composer_is_none() {
+        // Idle composer also starts with `›` but has no digit-then-`.`, so it
+        // must NOT be read as a menu — the caller falls back to the file logic.
+        let pane = "\
+• Done.
+› Implement {feature}
+gpt-5.5 xhigh · /tmp/foo";
+        assert_eq!(codex_status_from_pane(pane), None);
+    }
+
+    #[test]
+    fn codex_pane_working_wins_over_menu() {
+        // If both appear in the window, the in-progress turn takes priority.
+        let pane = "\
+› 1. Yes, continue
+• Working (3s • esc to interrupt)";
+        assert_eq!(
+            codex_status_from_pane(pane),
+            Some(SessionStatus::Working)
+        );
+    }
+
+    #[test]
+    fn codex_menu_line_detection() {
+        assert!(is_codex_menu_line("\u{203A} 1. Yes, continue"));
+        assert!(is_codex_menu_line("\u{203A}2. No")); // no space after ›
+        assert!(!is_codex_menu_line("\u{203A} Implement a feature")); // composer
+        assert!(!is_codex_menu_line("\u{203A} 1 no dot")); // digit without '.'
+        assert!(!is_codex_menu_line("2. not a menu")); // missing › marker
     }
 }
 
