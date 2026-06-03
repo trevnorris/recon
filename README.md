@@ -1,8 +1,10 @@
 # recon
 
-A tmux-native dashboard for managing [Claude Code](https://claude.ai/claude-code) agents.
+A tmux-native dashboard for managing [Claude Code](https://claude.ai/claude-code) and [OpenAI Codex CLI](https://github.com/openai/codex) agents.
 
-Run multiple Claude Code sessions in tmux, then manage them all without ever leaving the terminal — see what each agent is working on, which ones need your attention, switch between them, kill or spawn new ones, and resume past sessions. All from a single keybinding.
+Run multiple Claude Code and Codex sessions in tmux, then manage them all without ever leaving the terminal — see what each agent is working on, which ones need your attention, switch between them, kill or spawn new ones, and resume past sessions. All from a single keybinding.
+
+Both agent types appear side by side in one view, tagged by an **Agent** column (`claude` / `codex`). See [docs/codex-support.md](docs/codex-support.md) for how Codex sessions are discovered and tracked.
 
 ![recon demo](assets/demo.gif)
 
@@ -28,15 +30,15 @@ Creatures are rendered as colored pixel art using half-block characters. Working
 ### Table View (default)
 
 ```
-┌─ recon — Claude Code Sessions ──────────────────────────────────────────────────────────────────────────┐
-│  #  Session          Git(Project::Branch)   Directory          Status  Model       Context  Last Active │
-│  1  api-refactor     myapp::feat/auth       ~/repos/myapp      ● Input Opus 4.6    45k/1M   2m ago      │
-│  2  debug-pipeline   infra::main            ~/repos/infra      ● Work  Sonnet 4.6  12k/200k < 1m        │
-│  3  write-tests      myapp::feat/auth       ~/repos/myapp      ● Work  Haiku 4.5   8k/200k  < 1m        │
-│  4  code-review      webapp::pr-452         ~/repos/webapp     ● Idle  Sonnet 4.6  90k/200k 5m ago      │
-│  5  scratch          recon::main            ~/repos/recon      ● Idle  Opus 4.6    3k/1M    10m ago     │
-│  6  new-session      dotfiles::main         ~/repos/dotfiles   ● New   —           —        —           │
-└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ recon — Agent Sessions ───────────────────────────────────────────────────────────────────────────────────┐
+│ #  Session         Agent   Project::Branch    Directory         Status  Model       Context  Last Activity │
+│ 1  api-refactor    claude  myapp::feat/auth   ~/repos/myapp     ● Input Opus 4.6    45k/1M   2m ago        │
+│ 2  debug-pipeline  claude  infra::main        ~/repos/infra     ● Work  Sonnet 4.6  12k/200k < 1m          │
+│ 3  port-cli        codex   myapp::feat/auth   ~/repos/myapp     ● Input gpt-5.5     61k/258k < 1m          │
+│ 4  code-review     claude  webapp::pr-452     ~/repos/webapp    ● Idle  Sonnet 4.6  90k/200k 5m ago        │
+│ 5  refactor-api    codex   infra::main        ~/repos/infra     ● Work  gpt-5-codex 30k/258k < 1m          │
+│ 6  new-session     codex   dotfiles::main     ~/repos/dotfiles  ● New   —           —        —             │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 j/k navigate  Enter switch  / search  v view  q quit
 ```
 
@@ -47,7 +49,7 @@ j/k navigate  Enter switch  / search  v view  q quit
 
 ## How it works
 
-recon is built around **tmux**. Each Claude Code instance runs in its own tmux session.
+recon is built around **tmux**. Each agent (Claude Code or Codex) runs in its own tmux session.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -58,25 +60,26 @@ recon is built around **tmux**. Each Claude Code instance runs in its own tmux s
 │  │ api-refactor  │  │ debug-pipe    │  │ scratch      │ │
 │  │               │  │               │  │              │ │
 │  │  ┌──────────┐ │  │  ┌──────────┐ │  │  ┌────────┐  │ │
-│  │  │  claude  │ │  │  │  claude  │ │  │  │ claude │  │ │
+│  │  │  claude  │ │  │  │  codex   │ │  │  │ claude │  │ │
 │  │  └──────────┘ │  │  └──────────┘ │  │  └────────┘  │ │
 │  └───────┬───────┘  └───────┬───────┘  └───────┬──────┘ │
 │          │                  │                  │        │
 └──────────┼──────────────────┼──────────────────┼────────┘
            │                  │                  │
            ▼                  ▼                  ▼
-     ┌──────────────────────────────────────────────┐
-     │                 recon (TUI)                   │
-     │                                               │
-     │  reads:                                       │
-     │   • tmux list-panes → PID, session name       │
-     │   • ~/.claude/sessions/{PID}.json             │
-     │   • ~/.claude/projects/…/*.jsonl              │
-     │   • tmux capture-pane → status bar text       │
-     └──────────────────────────────────────────────┘
+     ┌──────────────────────────────────────────────────┐
+     │                  recon (TUI)                     │
+     │                                                  │
+     │   reads:                                         │
+     │    • tmux list-panes → PID, session name         │
+     │    • ~/.claude/sessions/{PID}.json    (claude)   │
+     │    • ~/.claude/projects/…/*.jsonl     (claude)   │
+     │    • ~/.codex/sessions/…/rollout-*.jsonl (codex) │
+     │    • tmux capture-pane → status bar text         │
+     └──────────────────────────────────────────────────┘
 ```
 
-**Status detection** inspects the Claude Code TUI status bar at the bottom of each tmux pane:
+**Status detection** inspects each agent's TUI at the bottom of its tmux pane. Claude Code:
 
 | Status bar text | State |
 |---|---|
@@ -85,7 +88,9 @@ recon is built around **tmux**. Each Claude Code instance runs in its own tmux s
 | anything else | **Idle** — waiting for your next prompt |
 | *(0 tokens)* | **New** — no interaction yet |
 
-**Session matching** uses `~/.claude/sessions/{PID}.json` files that Claude Code writes, linking each process to its session ID. No `ps` parsing or CWD-based heuristics.
+Codex status is derived primarily from its rollout file (turn started → **Working**, turn complete → **Input**), with a pane scrape to catch what the file can't express — `esc to interrupt` → **Working**, a `› N.` selection menu (the trust prompt or a tool-approval prompt) → **Input**. See [docs/codex-support.md](docs/codex-support.md) for the full rollout format and markers.
+
+**Session matching** uses `~/.claude/sessions/{PID}.json` files that Claude Code writes, linking each process to its session ID — no `ps` parsing or CWD-based heuristics. Codex has no such PID file, so its panes are matched to rollout files by working directory (walking up the process tree from the `codex` process to its tmux pane).
 
 ## Install
 
@@ -93,7 +98,7 @@ recon is built around **tmux**. Each Claude Code instance runs in its own tmux s
 cargo install --path .
 ```
 
-Requires tmux and [Claude Code](https://claude.ai/claude-code).
+Requires tmux and at least one of [Claude Code](https://claude.ai/claude-code) or [OpenAI Codex CLI](https://github.com/openai/codex).
 
 ## Usage
 
