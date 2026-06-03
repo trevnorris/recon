@@ -50,12 +50,15 @@ to the model-name lookup. `token_display`/`token_ratio` use it.
 `discover_codex_sessions()`. For each live `codex` tmux pane it links the pane to
 its rollout file and parses it.
 
-1. **`discover_codex_tmux_panes()`** — `tmux list-panes -a`, then keep panes that
-   are Codex. **Codex is an npm wrapper here**, so `pane_current_command` is
-   `node` (not `codex`); `node`/`bash`/`sh`/`zsh` panes are accepted only if a
-   child process named `codex` exists (`find_codex_child_pid` via `pgrep` +
-   `ps -o comm=`). A native `codex` pane is also handled. This means a
-   node-**Claude** pane is never misclassified as Codex (no `codex` child).
+1. **`discover_codex_tmux_panes()`** — start from the real `codex` processes
+   (`pgrep -x codex`) and walk **up** the parent chain (`ps -o ppid=`) until a
+   pid matches a tmux pane's leader PID (`tmux_pane_map`). This is robust to
+   nesting depth and to whatever `pane_current_command` reports. It's necessary
+   because Codex commonly runs as `shell -> node wrapper -> codex`, so the
+   `codex` process is a **grandchild** of the pane's leader — a direct-child
+   check (`pgrep -P`) misses it, and the pane's foreground command is usually
+   `node`, not `codex`. Walking up from the actual process also means Codex
+   running *outside* tmux is naturally ignored (its chain never hits a pane).
 2. **`recent_codex_rollouts()`** — collect `~/.codex/sessions/**/rollout-*.jsonl`
    modified in the last 24h, newest first, capped at 64. (See
    [Performance](#performance).)
@@ -142,9 +145,11 @@ it takes a turn it links to the rollout with real model/context/status.
 - **Rollout is written lazily on the first turn**, not at session start. A Codex
   sitting at its "trust this directory?" prompt has no rollout → shown as a **New
   placeholder** keyed `codex-tmux-<pane_target>`.
-- **`node` wrapper**: the npm package runs `node` → native
-  `@openai/codex-linux-x64/.../bin/codex` child. Detection relies on the child
-  process name, not `pane_current_command`.
+- **`node` wrapper + nesting**: the npm package runs `node` → native
+  `@openai/codex-linux-x64/.../bin/codex`, and when launched from an interactive
+  shell the chain is `bash -> node -> codex`, i.e. `codex` is a *grandchild* of
+  the pane. Detection therefore walks **up** from `codex` processes rather than
+  down from panes (a direct-child `pgrep -P` check misses the grandchild case).
 - **No PID→session file**: linking is cwd-based, so two Codex panes in the *same*
   cwd are ambiguous (newest rollout wins). Disambiguating by process start time
   vs `session_meta.timestamp` is a future refinement.

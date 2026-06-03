@@ -1717,90 +1717,96 @@ fn activity_age_secs(ts: Option<&str>) -> i64 {
     }
 }
 
-/// Get tmux panes running codex. Returns Vec<(pid, session_name, pane_target, pane_cwd)>.
+/// Get tmux panes running codex. Returns Vec<(codex_pid, session_name, pane_target, pane_cwd)>.
+///
+/// Codex can sit several levels below a pane (commonly `shell -> node wrapper ->
+/// codex`), and `pane_current_command` often reports `node` rather than `codex`.
+/// Scanning *down* from each pane is fragile to both. Instead we start from the
+/// actual `codex` processes and walk *up* the parent chain until we reach a tmux
+/// pane's leader PID — robust to nesting depth and to the foreground command.
 fn discover_codex_tmux_panes() -> Vec<(i32, String, String, String)> {
-    let output = match std::process::Command::new("tmux")
-        .args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_pid}|||#{session_name}|||#{pane_current_command}|||#{pane_current_path}|||#{window_index}|||#{pane_index}",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return vec![],
-    };
+    let codex = codex_pids();
+    if codex.is_empty() {
+        return Vec::new();
+    }
+    let panes = tmux_pane_map();
+    if panes.is_empty() {
+        return Vec::new();
+    }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut results = Vec::new();
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(6, "|||").collect();
-        if parts.len() < 6 {
-            continue;
-        }
-        let pane_pid: i32 = match parts[0].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let session_name = parts[1];
-        let command = parts[2];
-        let pane_path = parts[3];
-        let window_index = parts[4];
-        let pane_index = parts[5];
-
-        let pid = if command == "codex" {
-            // pane_current_command is the foreground process; pane_pid may be the
-            // shell. Prefer the real codex child PID when we can find it.
-            find_codex_child_pid(pane_pid).unwrap_or(pane_pid)
-        } else if command == "bash" || command == "sh" || command == "zsh" || command == "node" {
-            // Codex is distributed as an npm wrapper here: the pane runs `node`,
-            // which spawns the native `codex` binary as a child. A shell parent
-            // is also possible. Only treat the pane as Codex if a `codex` child
-            // actually exists (so node-Claude panes are not misclassified).
-            match find_codex_child_pid(pane_pid) {
-                Some(p) => p,
-                None => continue,
+    let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for codex_pid in codex {
+        let mut pid = codex_pid;
+        for _ in 0..16 {
+            if let Some((session, target, cwd)) = panes.get(&pid) {
+                // One entry per pane (guards against the chain re-entering the map).
+                if seen_targets.insert(target.clone()) {
+                    results.push((codex_pid, session.clone(), target.clone(), cwd.clone()));
+                }
+                break;
             }
-        } else {
-            continue;
-        };
-
-        let pane_target = format!("{session_name}:{window_index}.{pane_index}");
-        results.push((pid, session_name.to_string(), pane_target, pane_path.to_string()));
+            match parent_pid(pid) {
+                Some(ppid) if ppid > 1 && ppid != pid => pid = ppid,
+                _ => break,
+            }
+        }
     }
 
     results
 }
 
-/// Find a child process named "codex" under `parent_pid` (best effort).
-fn find_codex_child_pid(parent_pid: i32) -> Option<i32> {
-    let output = std::process::Command::new("pgrep")
-        .args(["-P", &parent_pid.to_string()])
+/// pane leader PID -> (session_name, pane_target, pane_cwd) for every tmux pane.
+fn tmux_pane_map() -> HashMap<i32, (String, String, String)> {
+    let output = match std::process::Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_pid}|||#{session_name}|||#{pane_current_path}|||#{window_index}|||#{pane_index}",
+        ])
         .output()
-        .ok()?;
-    for child in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Ok(cpid) = child.trim().parse::<i32>() {
-            if process_name(cpid).as_deref() == Some("codex") {
-                return Some(cpid);
-            }
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return HashMap::new(),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.splitn(5, "|||").collect();
+        if parts.len() < 5 {
+            continue;
         }
+        let pid: i32 = match parts[0].parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let target = format!("{}:{}.{}", parts[1], parts[3], parts[4]);
+        map.insert(pid, (parts[1].to_string(), target, parts[2].to_string()));
     }
-    None
+    map
 }
 
-/// Read a process's command name via `ps` (basename only).
-fn process_name(pid: i32) -> Option<String> {
+/// All running `codex` process PIDs (the native binary).
+fn codex_pids() -> Vec<i32> {
+    let output = match std::process::Command::new("pgrep").args(["-x", "codex"]).output() {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .collect()
+}
+
+/// Parent PID of a process via `ps` (cross-platform).
+fn parent_pid(pid: i32) -> Option<i32> {
     let output = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.rsplit('/').next().unwrap_or(&name).to_string())
-    }
+    String::from_utf8_lossy(&output.stdout).trim().parse::<i32>().ok()
 }
 
 #[cfg(test)]
