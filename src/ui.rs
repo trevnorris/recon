@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::app::App;
-use crate::session::SessionStatus;
+use crate::session::{AgentKind, SessionStatus};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let show_search = app.filter_active || !app.filter_text.is_empty();
@@ -39,6 +39,7 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
     let header = Row::new(vec![
         Cell::from(" # "),
         Cell::from("Session"),
+        Cell::from("Agent"),
         Cell::from("Project"),
         Cell::from("Directory"),
         Cell::from("Status"),
@@ -64,6 +65,13 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
                 .tmux_session
                 .as_deref()
                 .unwrap_or("—");
+
+            let (agent_label, agent_color) = match session.agent_kind {
+                AgentKind::Claude => ("claude", Color::Magenta),
+                AgentKind::Codex => ("codex", Color::Cyan),
+            };
+            let agent_cell =
+                Cell::from(agent_label).style(Style::default().fg(agent_color));
 
             // Status: colored dot + label
             let (status_dot, status_label, status_color) = match session.status {
@@ -120,6 +128,7 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
             let row = Row::new(vec![
                 Cell::from(num),
                 Cell::from(tmux_name.to_string()),
+                agent_cell,
                 project_cell,
                 dir_cell,
                 status_cell,
@@ -141,6 +150,7 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
     let widths = [
         Constraint::Length(4),   // #
         Constraint::Length(16),  // Session
+        Constraint::Length(7),   // Agent
         Constraint::Min(20),    // Project (repo + branch)
         Constraint::Length(20), // Directory
         Constraint::Length(10), // Status
@@ -154,7 +164,7 @@ fn render_table(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" recon — Claude Code Sessions "),
+                .title(" recon — Agent Sessions "),
         );
 
     frame.render_widget(table, area);

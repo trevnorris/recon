@@ -693,6 +693,8 @@ mod tests {
             jsonl_path: PathBuf::new(),
             last_file_size: 0,
             tags: std::collections::HashMap::new(),
+            agent_kind: crate::session::AgentKind::Claude,
+            context_window: None,
         }
     }
 

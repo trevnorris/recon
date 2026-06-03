@@ -88,6 +88,22 @@ impl SessionStatus {
     }
 }
 
+/// Which agent CLI a session belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    Claude,
+    Codex,
+}
+
+impl AgentKind {
+    pub fn label(&self) -> &str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
@@ -108,6 +124,12 @@ pub struct Session {
     pub jsonl_path: PathBuf,
     pub last_file_size: u64,
     pub tags: HashMap<String, String>,
+    /// Which agent CLI this session belongs to (Claude or Codex).
+    pub agent_kind: AgentKind,
+    /// Explicit context-window size in tokens. When set (e.g. read from a Codex
+    /// rollout), it overrides the model-name lookup. `None` falls back to
+    /// `model::context_window`.
+    pub context_window: Option<u64>,
 }
 
 impl Session {
@@ -118,23 +140,27 @@ impl Session {
         }
     }
 
+    /// Effective context-window size: explicit override (e.g. from a Codex
+    /// rollout) if present, otherwise the model-name lookup.
+    fn effective_window(&self) -> u64 {
+        match self.context_window {
+            Some(w) if w > 0 => w,
+            _ => self
+                .model
+                .as_deref()
+                .map(model::context_window)
+                .unwrap_or(200_000),
+        }
+    }
+
     pub fn token_display(&self) -> String {
         let used = self.total_input_tokens + self.total_output_tokens;
-        let window = self
-            .model
-            .as_deref()
-            .map(model::context_window)
-            .unwrap_or(200_000);
-        format!("{}k / {}", used / 1000, format_window(window))
+        format!("{}k / {}", used / 1000, format_window(self.effective_window()))
     }
 
     pub fn token_ratio(&self) -> f64 {
         let used = self.total_input_tokens + self.total_output_tokens;
-        let window = self
-            .model
-            .as_deref()
-            .map(model::context_window)
-            .unwrap_or(200_000);
+        let window = self.effective_window();
         if window == 0 {
             return 0.0;
         }
@@ -299,6 +325,8 @@ pub fn discover_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sessio
                 jsonl_path: path,
                 last_file_size: info.file_size,
                 tags,
+                agent_kind: AgentKind::Claude,
+                context_window: None,
             });
         }
     }
@@ -394,6 +422,8 @@ pub fn discover_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sessio
                 jsonl_path: path,
                 last_file_size: info.file_size,
                 tags,
+                agent_kind: AgentKind::Claude,
+                context_window: None,
             });
         } else {
             // No JSONL found — brand-new session, show as New placeholder
@@ -418,9 +448,14 @@ pub fn discover_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Sessio
                 jsonl_path: PathBuf::new(),
                 last_file_size: 0,
                 tags,
+                agent_kind: AgentKind::Claude,
+                context_window: None,
             });
         }
     }
+
+    // Append live Codex sessions (matched by cwd to their rollout files).
+    sessions.extend(discover_codex_sessions(prev_sessions));
 
     // Sort by last activity at minute resolution (most recent first),
     // then by started_at as tiebreaker. Truncating to the minute prevents
@@ -1243,6 +1278,531 @@ fn find_claude_child_pid(parent_pid: i32) -> Option<i32> {
         .find(|pid| sessions_dir.join(format!("{pid}.json")).exists())
 }
 
+// ============================================================================
+// Codex support
+// ============================================================================
+//
+// Codex CLI stores each session as a rollout JSONL file under
+// ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl. Unlike Claude there is
+// no {PID}.json mapping a live process to its session, so we link a live `codex`
+// tmux pane to its rollout by matching the pane's working directory to the `cwd`
+// recorded in the rollout's `session_meta` line, preferring the most recently
+// modified match.
+
+/// Parsed state from a Codex rollout file.
+struct CodexInfo {
+    input_tokens: u64,
+    output_tokens: u64,
+    model: Option<String>,
+    context_window: Option<u64>,
+    cwd: Option<String>,
+    last_activity: Option<String>,
+    started_at: u64,
+    file_size: u64,
+    /// Most recent task lifecycle event: Some(true)=task_started (a turn is in
+    /// progress), Some(false)=task_complete (turn finished, awaiting the user),
+    /// None=neither seen this parse (file unchanged or brand new).
+    last_task_started: Option<bool>,
+}
+
+/// Discover live Codex sessions by matching `codex` tmux panes to rollout files.
+fn discover_codex_sessions(prev_sessions: &HashMap<String, Session>) -> Vec<Session> {
+    let panes = discover_codex_tmux_panes();
+    if panes.is_empty() {
+        // Fast path: do no filesystem work when no Codex pane is running.
+        return Vec::new();
+    }
+
+    let rollouts = recent_codex_rollouts();
+    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for (pid, tmux_session, pane_target, pane_cwd) in panes {
+        let want = canonical_path(&pane_cwd);
+
+        // Most-recently-modified rollout whose meta cwd matches this pane and
+        // that no other pane has already claimed.
+        let mut best: Option<&(PathBuf, String, std::time::SystemTime)> = None;
+        for r in &rollouts {
+            if used.contains(&r.0) || canonical_path(&r.1) != want {
+                continue;
+            }
+            if best.map_or(true, |b| r.2 > b.2) {
+                best = Some(r);
+            }
+        }
+
+        let Some((path, meta_cwd, _)) = best else {
+            // Live codex pane with no rollout yet (e.g. still at the startup
+            // "trust this directory?" prompt). Show a New placeholder so the
+            // pane is still visible, mirroring Claude's brand-new handling.
+            let (project_name, relative_dir, branch) = git_project_info(&pane_cwd);
+            out.push(Session {
+                session_id: format!("codex-tmux-{pane_target}"),
+                project_name,
+                branch,
+                cwd: pane_cwd,
+                relative_dir,
+                tmux_session: Some(tmux_session),
+                pane_target: Some(pane_target),
+                model: None,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                status: SessionStatus::New,
+                pid: Some(pid),
+                effort: None,
+                last_activity: None,
+                started_at: 0,
+                jsonl_path: PathBuf::new(),
+                last_file_size: 0,
+                tags: HashMap::new(),
+                agent_kind: AgentKind::Codex,
+                context_window: None,
+            });
+            continue;
+        };
+        let path = path.clone();
+        let meta_cwd = meta_cwd.clone();
+        used.insert(path.clone());
+
+        let session_id = codex_session_id(&path);
+        let prev = prev_sessions.get(&session_id);
+        let info = parse_codex_rollout(&path, prev);
+
+        let cwd = info.cwd.clone().unwrap_or(meta_cwd);
+        let (project_name, relative_dir, branch) = git_project_info(&cwd);
+        let status = codex_status(&info, prev);
+
+        out.push(Session {
+            session_id,
+            project_name,
+            branch,
+            cwd,
+            relative_dir,
+            tmux_session: Some(tmux_session),
+            pane_target: Some(pane_target),
+            model: info.model,
+            total_input_tokens: info.input_tokens,
+            total_output_tokens: info.output_tokens,
+            status,
+            pid: Some(pid),
+            effort: None,
+            last_activity: info.last_activity,
+            started_at: info.started_at,
+            jsonl_path: path,
+            last_file_size: info.file_size,
+            tags: HashMap::new(),
+            agent_kind: AgentKind::Codex,
+            context_window: info.context_window,
+        });
+    }
+
+    out
+}
+
+/// Canonicalize a path string for comparison, falling back to a trimmed copy.
+fn canonical_path(p: &str) -> String {
+    Path::new(p)
+        .canonicalize()
+        .map(|c| c.to_string_lossy().to_string())
+        .unwrap_or_else(|_| p.trim_end_matches('/').to_string())
+}
+
+/// Session id for a rollout = the trailing UUID of its filename, prefixed with
+/// "codex-" so it can't collide with a Claude session id in the cache.
+fn codex_session_id(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // rollout-2026-06-03T14-21-31-019e8f25-fb20-71a0-bd35-9dcaaa3a01c4
+    // → the UUID is the last 5 dash-separated groups.
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() >= 5 {
+        format!("codex-{}", parts[parts.len() - 5..].join("-"))
+    } else {
+        format!("codex-{stem}")
+    }
+}
+
+/// Collect recent Codex rollout files as (path, meta_cwd, mtime), limited to
+/// files modified within the last 24h so a single poll stays cheap.
+fn recent_codex_rollouts() -> Vec<(PathBuf, String, std::time::SystemTime)> {
+    let dir = match dirs::home_dir() {
+        Some(h) => h.join(".codex").join("sessions"),
+        None => return Vec::new(),
+    };
+    let cutoff = std::time::SystemTime::now().checked_sub(Duration::from_secs(24 * 3600));
+
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    collect_rollout_files(&dir, cutoff, 0, &mut files);
+
+    // Newest first, then cap to keep first-line parsing bounded.
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.truncate(64);
+
+    files
+        .into_iter()
+        .filter_map(|(path, mtime)| codex_rollout_cwd(&path).map(|cwd| (path, cwd, mtime)))
+        .collect()
+}
+
+/// Recursively gather rollout-*.jsonl files modified after `cutoff`.
+fn collect_rollout_files(
+    dir: &Path,
+    cutoff: Option<std::time::SystemTime>,
+    depth: usize,
+    out: &mut Vec<(PathBuf, std::time::SystemTime)>,
+) {
+    if depth > 5 {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            collect_rollout_files(&path, cutoff, depth + 1, out);
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if let Some(cut) = cutoff {
+            if mtime < cut {
+                continue;
+            }
+        }
+        out.push((path, mtime));
+    }
+}
+
+/// Read the working directory recorded in a rollout's `session_meta` line.
+fn codex_rollout_cwd(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        match read_line_capped(&mut reader, &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
+                if let Some(cwd) = v
+                    .get("payload")
+                    .and_then(|p| p.get("cwd"))
+                    .and_then(|c| c.as_str())
+                {
+                    return Some(cwd.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a Codex rollout file. Reuses cached values when the file hasn't grown
+/// since the last poll (signalled by `last_task_started == None`).
+fn parse_codex_rollout(path: &Path, prev: Option<&Session>) -> CodexInfo {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            return CodexInfo {
+                input_tokens: prev.map(|s| s.total_input_tokens).unwrap_or(0),
+                output_tokens: prev.map(|s| s.total_output_tokens).unwrap_or(0),
+                model: prev.and_then(|s| s.model.clone()),
+                context_window: prev.and_then(|s| s.context_window),
+                cwd: prev.map(|s| s.cwd.clone()),
+                last_activity: prev.and_then(|s| s.last_activity.clone()),
+                started_at: prev.map(|s| s.started_at).unwrap_or(0),
+                file_size: 0,
+                last_task_started: None,
+            };
+        }
+    };
+
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    // Unchanged since last poll → reuse cached values and let codex_status fall
+    // back to the previous status.
+    if let Some(p) = prev {
+        if p.last_file_size == file_size && file_size > 0 {
+            return CodexInfo {
+                input_tokens: p.total_input_tokens,
+                output_tokens: p.total_output_tokens,
+                model: p.model.clone(),
+                context_window: p.context_window,
+                cwd: Some(p.cwd.clone()),
+                last_activity: p.last_activity.clone(),
+                started_at: p.started_at,
+                file_size,
+                last_task_started: None,
+            };
+        }
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut model = None;
+    let mut context_window = None;
+    let mut cwd = None;
+    let mut last_activity = None;
+    let mut started_at = 0u64;
+    let mut last_task_started: Option<bool> = None;
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match read_line_capped(&mut reader, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()) {
+            last_activity = Some(ts.to_string());
+        }
+        let payload = v.get("payload");
+
+        match ty {
+            "session_meta" => {
+                if let Some(c) = payload.and_then(|p| p.get("cwd")).and_then(|c| c.as_str()) {
+                    cwd = Some(c.to_string());
+                }
+            }
+            "turn_context" => {
+                if let Some(m) = payload.and_then(|p| p.get("model")).and_then(|m| m.as_str()) {
+                    model = Some(m.to_string());
+                }
+            }
+            "event_msg" => {
+                let sub = payload
+                    .and_then(|p| p.get("type"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                match sub {
+                    "task_started" => {
+                        last_task_started = Some(true);
+                        if let Some(w) = payload
+                            .and_then(|p| p.get("model_context_window"))
+                            .and_then(|w| w.as_u64())
+                        {
+                            context_window = Some(w);
+                        }
+                        if started_at == 0 {
+                            if let Some(s) = payload
+                                .and_then(|p| p.get("started_at"))
+                                .and_then(|s| s.as_u64())
+                            {
+                                started_at = s.saturating_mul(1000);
+                            }
+                        }
+                    }
+                    "task_complete" => last_task_started = Some(false),
+                    "token_count" => {
+                        if let Some(info) = payload.and_then(|p| p.get("info")) {
+                            if let Some(w) =
+                                info.get("model_context_window").and_then(|w| w.as_u64())
+                            {
+                                context_window = Some(w);
+                            }
+                            // last_token_usage = current context occupancy;
+                            // total_token_usage = cumulative across turns.
+                            let usage = info
+                                .get("last_token_usage")
+                                .or_else(|| info.get("total_token_usage"));
+                            if let Some(u) = usage {
+                                input_tokens = u
+                                    .get("input_tokens")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(input_tokens);
+                                output_tokens = u
+                                    .get("output_tokens")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(output_tokens);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if model.is_none() {
+        model = prev.and_then(|s| s.model.clone());
+    }
+    if context_window.is_none() {
+        context_window = prev.and_then(|s| s.context_window);
+    }
+
+    CodexInfo {
+        input_tokens,
+        output_tokens,
+        model,
+        context_window,
+        cwd,
+        last_activity,
+        started_at,
+        file_size,
+        last_task_started,
+    }
+}
+
+/// Determine a Codex session's status from rollout events.
+/// - Working: a turn is in progress (last task event is task_started) and recent
+/// - Input:   the last turn completed and the session is waiting on the user
+/// - Idle:    stale, or completed long ago
+/// - New:     a fresh session with no turns or tokens yet
+fn codex_status(info: &CodexInfo, prev: Option<&Session>) -> SessionStatus {
+    let age = activity_age_secs(info.last_activity.as_deref());
+    match info.last_task_started {
+        Some(true) => {
+            if age < 120 {
+                SessionStatus::Working
+            } else {
+                SessionStatus::Idle
+            }
+        }
+        Some(false) => {
+            if age < 600 {
+                SessionStatus::Input
+            } else {
+                SessionStatus::Idle
+            }
+        }
+        // No new task events this parse (file unchanged, or brand new).
+        None => {
+            if let Some(p) = prev {
+                p.status.clone()
+            } else if info.input_tokens == 0 && info.output_tokens == 0 {
+                SessionStatus::New
+            } else {
+                SessionStatus::Idle
+            }
+        }
+    }
+}
+
+/// Seconds since an ISO-8601 timestamp; i64::MAX if missing/unparseable.
+fn activity_age_secs(ts: Option<&str>) -> i64 {
+    use chrono::{DateTime, Utc};
+    match ts.and_then(|s| s.parse::<DateTime<Utc>>().ok()) {
+        Some(dt) => (Utc::now() - dt).num_seconds().max(0),
+        None => i64::MAX,
+    }
+}
+
+/// Get tmux panes running codex. Returns Vec<(pid, session_name, pane_target, pane_cwd)>.
+fn discover_codex_tmux_panes() -> Vec<(i32, String, String, String)> {
+    let output = match std::process::Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_pid}|||#{session_name}|||#{pane_current_command}|||#{pane_current_path}|||#{window_index}|||#{pane_index}",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return vec![],
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.splitn(6, "|||").collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let pane_pid: i32 = match parts[0].parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let session_name = parts[1];
+        let command = parts[2];
+        let pane_path = parts[3];
+        let window_index = parts[4];
+        let pane_index = parts[5];
+
+        let pid = if command == "codex" {
+            // pane_current_command is the foreground process; pane_pid may be the
+            // shell. Prefer the real codex child PID when we can find it.
+            find_codex_child_pid(pane_pid).unwrap_or(pane_pid)
+        } else if command == "bash" || command == "sh" || command == "zsh" || command == "node" {
+            // Codex is distributed as an npm wrapper here: the pane runs `node`,
+            // which spawns the native `codex` binary as a child. A shell parent
+            // is also possible. Only treat the pane as Codex if a `codex` child
+            // actually exists (so node-Claude panes are not misclassified).
+            match find_codex_child_pid(pane_pid) {
+                Some(p) => p,
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+
+        let pane_target = format!("{session_name}:{window_index}.{pane_index}");
+        results.push((pid, session_name.to_string(), pane_target, pane_path.to_string()));
+    }
+
+    results
+}
+
+/// Find a child process named "codex" under `parent_pid` (best effort).
+fn find_codex_child_pid(parent_pid: i32) -> Option<i32> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-P", &parent_pid.to_string()])
+        .output()
+        .ok()?;
+    for child in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Ok(cpid) = child.trim().parse::<i32>() {
+            if process_name(cpid).as_deref() == Some("codex") {
+                return Some(cpid);
+            }
+        }
+    }
+    None
+}
+
+/// Read a process's command name via `ps` (basename only).
+fn process_name(pid: i32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.rsplit('/').next().unwrap_or(&name).to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,6 +1898,77 @@ mod tests {
     #[test]
     fn validate_cwd_accepts_real_dir() {
         assert!(validate_cwd("/tmp"));
+    }
+
+    #[test]
+    fn codex_session_id_extracts_uuid() {
+        let p = Path::new(
+            "/x/rollout-2026-06-03T14-21-31-019e8f25-fb20-71a0-bd35-9dcaaa3a01c4.jsonl",
+        );
+        assert_eq!(
+            codex_session_id(p),
+            "codex-019e8f25-fb20-71a0-bd35-9dcaaa3a01c4"
+        );
+    }
+
+    #[test]
+    fn parse_codex_rollout_extracts_fields_and_status() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let lines = [
+            serde_json::json!({"timestamp": now, "type":"session_meta",
+                "payload":{"id":"x","cwd":"/tmp/foo"}}),
+            serde_json::json!({"timestamp": now, "type":"turn_context",
+                "payload":{"model":"gpt-5.5"}}),
+            serde_json::json!({"timestamp": now, "type":"event_msg",
+                "payload":{"type":"task_started","model_context_window":258400u64,
+                "started_at":1780518109u64}}),
+            serde_json::json!({"timestamp": now, "type":"event_msg",
+                "payload":{"type":"token_count","info":{"model_context_window":258400u64,
+                "last_token_usage":{"input_tokens":25194u64,"output_tokens":429u64}}}}),
+            serde_json::json!({"timestamp": now, "type":"event_msg",
+                "payload":{"type":"task_complete"}}),
+        ];
+        let content: String = lines.iter().map(|l| format!("{l}\n")).collect();
+
+        let dir = std::env::temp_dir().join(format!("recon-codex-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(
+            "rollout-2026-06-03T14-21-31-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl",
+        );
+        fs::write(&path, content).unwrap();
+
+        let info = parse_codex_rollout(&path, None);
+        assert_eq!(info.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(info.context_window, Some(258400));
+        assert_eq!(info.input_tokens, 25194);
+        assert_eq!(info.output_tokens, 429);
+        assert_eq!(info.cwd.as_deref(), Some("/tmp/foo"));
+        assert_eq!(info.last_task_started, Some(false));
+
+        // session_meta cwd is readable for pane→rollout linking.
+        assert_eq!(codex_rollout_cwd(&path).as_deref(), Some("/tmp/foo"));
+
+        // Last event is a fresh task_complete → awaiting the user → Input.
+        assert_eq!(codex_status(&info, None), SessionStatus::Input);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_status_working_while_turn_in_progress() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let info = CodexInfo {
+            input_tokens: 100,
+            output_tokens: 10,
+            model: Some("gpt-5.5".into()),
+            context_window: Some(258400),
+            cwd: Some("/tmp/foo".into()),
+            last_activity: Some(now),
+            started_at: 0,
+            file_size: 1,
+            last_task_started: Some(true),
+        };
+        assert_eq!(codex_status(&info, None), SessionStatus::Working);
     }
 }
 

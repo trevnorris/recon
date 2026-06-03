@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-/// Monitor and manage Claude Code sessions running in tmux
+/// Monitor and manage Claude Code and Codex sessions running in tmux
 #[derive(Parser)]
 #[command(name = "recon", version)]
 pub struct Cli {

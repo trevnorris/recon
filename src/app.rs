@@ -422,6 +422,7 @@ impl App {
             .map(|(i, s)| {
                 serde_json::json!({
                     "index": i + 1,
+                    "agent": s.agent_kind.label(),
                     "session_id": s.session_id,
                     "project_name": s.project_name,
                     "branch": s.branch,

@@ -7,6 +7,10 @@ pub fn display_name(model_id: &str) -> &str {
         "claude-haiku-4-5-20251001" => "Haiku 4.5",
         "claude-opus-4-20250514" => "Opus 4",
         "claude-sonnet-4-20250514" => "Sonnet 4",
+        // Codex / OpenAI models
+        "gpt-5.5" => "GPT-5.5",
+        "gpt-5-codex" => "GPT-5 Codex",
+        "gpt-5" => "GPT-5",
         _ => model_id,
     }
 }
